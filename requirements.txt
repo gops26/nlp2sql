@@ -1,0 +1,5 @@
+google-genai>=1.0.0
+langgraph>=0.2.0
+pyodbc>=5.0.0
+flashtext>=2.7
+python-dotenv>=1.0.0

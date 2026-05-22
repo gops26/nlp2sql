@@ -1,0 +1,675 @@
+/* =====================================================================
+   ERP Candidate Module - Final Database Schema (MS SQL)
+   ---------------------------------------------------------------------
+   GOALS
+   1) Shared candidate pool (one master record per person)
+   2) Multiple resume versions and documents per candidate
+   3) Storage-agnostic document references (works with S3 today, other later)
+   4) Common address/location model reusable across modules (jobs/vendors/clients/employees)
+   5) Traditional filter-based search (skills, exp, location, relocate, etc.)
+   6) AI search support (natural language -> constraints + semantic ranking)
+   ---------------------------------------------------------------------
+   IMPORTANT RELATIONSHIPS
+   - recruit.Candidate (master person)
+   - recruit.CandidateIdentity (emails/phones; EMAIL is globally unique, case-insensitive)
+   - recruit.CandidateDocument (resumes/docs; references storage using Provider + Locator)
+   - core.Address + core.EntityAddress (shared addresses for any entity type)
+   - recruit.CandidateSearchText (materialized search text for FTS + AI)
+   - recruit.CandidateEmbedding (optional semantic vectors)
+   - recruit.AISearchLog (audit/troubleshooting for AI search)
+   ===================================================================== */
+
+/* ============================================================
+   1) CORE SCHEMA - Reusable Location/Address Model
+   ============================================================ */
+
+CREATE SCHEMA core AUTHORIZATION dbo;
+GO
+
+/* core.Country
+   - Lookup/reference table
+   - Used to normalize country for addresses and for dropdown/autocomplete
+   - Example: Iso2='US', Name='United States'
+*/
+CREATE TABLE core.Country (
+    CountryId INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_Country PRIMARY KEY,
+    Iso2      CHAR(2) NOT NULL CONSTRAINT UQ_Country_Iso2 UNIQUE,   -- ISO-3166 alpha-2 e.g. US, CA, IN
+    Name      NVARCHAR(100) NOT NULL                                -- Display name e.g. 'United States'
+);
+GO
+
+/* core.StateProvince
+   - Lookup/reference table for states/provinces under a country
+   - Example: CountryId=US, Code='IA', Name='Iowa'
+*/
+CREATE TABLE core.StateProvince (
+    StateId   INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_StateProvince PRIMARY KEY,
+    CountryId INT NOT NULL,                                         -- FK -> core.Country
+    Code      NVARCHAR(10) NULL,                                    -- e.g. IA, CA, ON (optional)
+    Name      NVARCHAR(100) NOT NULL,                               -- e.g. Iowa, Ontario
+    CONSTRAINT FK_StateProvince_Country
+        FOREIGN KEY (CountryId) REFERENCES core.Country(CountryId)
+);
+GO
+
+CREATE INDEX IX_StateProvince_Country_Name
+ON core.StateProvince(CountryId, Name);
+GO
+
+/* core.City
+   - Lookup/reference table for cities under a state/province
+   - Used for consistent City autocomplete and filtering
+   - Example: State=Iowa, City='Des Moines'
+*/
+CREATE TABLE core.City (
+    CityId  BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_City PRIMARY KEY,
+    StateId INT NOT NULL,                                           -- FK -> core.StateProvince
+    Name    NVARCHAR(150) NOT NULL,                                 -- City name
+    CONSTRAINT FK_City_StateProvince
+        FOREIGN KEY (StateId) REFERENCES core.StateProvince(StateId)
+);
+GO
+
+CREATE INDEX IX_City_State_Name
+ON core.City(StateId, Name);
+GO
+
+/* core.Address
+   - Stores an actual address instance (street + city + postal)
+   - City is normalized via CityId
+   - IMPORTANT: many entities can share an address record, but usually you create new per entity
+*/
+CREATE TABLE core.Address (
+    AddressId   BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_Address PRIMARY KEY,
+
+    Line1       NVARCHAR(200) NULL,                                 -- Street address line 1
+    Line2       NVARCHAR(200) NULL,                                 -- Street address line 2 (apt/suite)
+    CityId      BIGINT NULL,                                        -- FK -> core.City
+    PostalCode  NVARCHAR(20) NULL,                                  -- Zip/postal code
+
+    Latitude    DECIMAL(9,6) NULL,                                  -- Optional geo fields (future)
+    Longitude   DECIMAL(9,6) NULL
+);
+GO
+
+ALTER TABLE core.Address
+ADD CONSTRAINT FK_Address_City
+FOREIGN KEY (CityId) REFERENCES core.City(CityId);
+GO
+
+/* core.EntityAddress
+   - Generic bridge to link ANY entity to an address
+   - This is how we reuse address model across:
+     Candidate, Job, Vendor, Client, Employee, etc.
+   - EntityType decides “which table” the EntityId belongs to.
+   - Example:
+     EntityType='CANDIDATE', EntityId=123, AddressType='HOME', IsPrimary=1
+*/
+CREATE TABLE core.EntityAddress (
+    EntityAddressId BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_EntityAddress PRIMARY KEY,
+
+    EntityType      NVARCHAR(30) NOT NULL,                          -- 'CANDIDATE','JOB','VENDOR','CLIENT','EMPLOYEE'
+    EntityId        BIGINT NOT NULL,                                -- ID from that entity table
+    AddressId       BIGINT NOT NULL,                                -- FK -> core.Address
+
+    AddressType     NVARCHAR(30) NULL,                              -- HOME, BILLING, OFFICE, JOB_SITE, HQ
+    IsPrimary       BIT NOT NULL CONSTRAINT DF_EntityAddress_IsPrimary DEFAULT(0),
+
+    CreatedOn       DATETIME2(0) NOT NULL CONSTRAINT DF_EntityAddress_CreatedOn DEFAULT(SYSDATETIME()),
+
+    CONSTRAINT FK_EntityAddress_Address
+        FOREIGN KEY (AddressId) REFERENCES core.Address(AddressId)
+);
+GO
+
+CREATE INDEX IX_EntityAddress_Entity
+ON core.EntityAddress(EntityType, EntityId);
+GO
+
+CREATE INDEX IX_EntityAddress_Address
+ON core.EntityAddress(AddressId);
+GO
+
+
+/* ============================================================
+   2) RECRUITMENT SCHEMA - Candidate Module
+   ============================================================ */
+
+CREATE SCHEMA recruit AUTHORIZATION dbo;
+GO
+
+/* recruit.Candidate
+   - Master record for a person (shared pool across all companies)
+   - This is where structured filters live:
+     experience, relocate, remote/hybrid, status, work auth, etc.
+
+   Notes for juniors:
+   - CandidateCode is a friendly ID used by UI (like OOC-1000)
+   - CandidateId is the real PK for relationships
+   - Email is NOT stored here. Email lives in CandidateIdentity so we can:
+     (1) enforce global uniqueness, (2) support multiple emails, (3) store alt emails.
+*/
+CREATE TABLE recruit.Candidate (
+    CandidateId           BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_Candidate PRIMARY KEY,
+
+    CandidateCode         NVARCHAR(30) NOT NULL,                    -- Example: 'OOC-1000' (generated by app)
+    FirstName             NVARCHAR(100) NOT NULL,
+    MiddleName            NVARCHAR(100) NULL,
+    LastName              NVARCHAR(100) NOT NULL,
+    DateOfBirth           DATE NULL,                                -- Optional; sensitive; used only for dedupe if needed
+
+    Phone                 NVARCHAR(30) NULL,
+    Mobile                NVARCHAR(30) NULL,
+    WhatsAppEnabled       BIT NOT NULL CONSTRAINT DF_Candidate_WhatsAppEnabled DEFAULT(0),
+
+    JobTitle              NVARCHAR(200) NULL,                       -- Candidate's current/last title
+    YearsOfExperience     DECIMAL(5,2) NULL,                        -- Example: 7.5 years
+
+    CandidateStatus       NVARCHAR(20) NOT NULL CONSTRAINT DF_Candidate_Status DEFAULT(N'Available'),
+    -- CandidateStatus typical values: Available, Inactive (can be expanded later)
+
+    WorkAuthorization     NVARCHAR(50) NULL,                        -- Example: Citizen, GC, H1B (later can become lookup table)
+    SecurityClearance     BIT NULL,                                 -- Simple yes/no as per use case
+    WillingToRelocate     BIT NULL,                                 -- IMPORTANT: use BIT for reliable filtering
+    RelocationNotes       NVARCHAR(200) NULL,                       -- Optional text: 'Open to Midwest, not West coast'
+
+    RemoteStatus          NVARCHAR(20) NOT NULL CONSTRAINT DF_Candidate_Remote DEFAULT(N'OnSite'),
+    -- RemoteStatus typical values: OnSite, Remote, Hybrid
+
+    EmploymentType        NVARCHAR(30) NULL,                        -- Example: Full-time, Part-time, Contract
+
+    ExpectedRateFrom      DECIMAL(18,2) NULL,                       -- Example: 65
+    ExpectedRateTo        DECIMAL(18,2) NULL,                       -- Example: 80
+    ExpectedRateType      NVARCHAR(20) NULL,                        -- Example: Hourly, Salaried, Daily
+
+    CurrentRate           DECIMAL(18,2) NULL,
+    CurrentRateType       NVARCHAR(20) NULL,
+
+    Gender                NVARCHAR(30) NULL,
+    MaritalStatus         NVARCHAR(30) NULL,
+    Industry              NVARCHAR(100) NULL,
+
+    ProfileSummary        NVARCHAR(MAX) NULL,                       -- Recruiter notes or summary (also used in search)
+
+    LinkedInUrl           NVARCHAR(500) NULL,
+    TwitterUrl            NVARCHAR(500) NULL,
+    FacebookUrl           NVARCHAR(500) NULL,
+    GitHubUrl             NVARCHAR(500) NULL,
+    VideoResumeUrl        NVARCHAR(500) NULL,
+
+    PrimaryAddressId      BIGINT NULL,                              -- Convenience FK (fast reads). Multi-address via core.EntityAddress.
+
+    CreatedByUserId       BIGINT NULL,
+    CreatedOn             DATETIME2(0) NOT NULL CONSTRAINT DF_Candidate_CreatedOn DEFAULT(SYSDATETIME()),
+    ModifiedByUserId      BIGINT NULL,
+    ModifiedOn            DATETIME2(0) NOT NULL CONSTRAINT DF_Candidate_ModifiedOn DEFAULT(SYSDATETIME()),
+
+    IsDeleted             BIT NOT NULL CONSTRAINT DF_Candidate_IsDeleted DEFAULT(0)
+);
+GO
+
+ALTER TABLE recruit.Candidate
+ADD CONSTRAINT FK_Candidate_PrimaryAddress
+FOREIGN KEY (PrimaryAddressId) REFERENCES core.Address(AddressId);
+GO
+
+CREATE UNIQUE INDEX UX_Candidate_CandidateCode
+ON recruit.Candidate(CandidateCode)
+WHERE IsDeleted = 0;
+GO
+
+CREATE INDEX IX_Candidate_Status_Exp_Remote
+ON recruit.Candidate(CandidateStatus, YearsOfExperience, RemoteStatus)
+INCLUDE (FirstName, LastName, JobTitle, WillingToRelocate, WorkAuthorization, ModifiedOn);
+GO
+
+
+/* recruit.CandidateIdentity
+   - Stores emails/phones/other identities for the candidate
+   - Email uniqueness is enforced here (case-insensitive)
+   - Supports alternate emails naturally (multiple rows)
+
+   Example rows:
+   CandidateId=123, IdentityType='EMAIL', IdentityValue='john@gmail.com', IsPrimary=1
+   CandidateId=123, IdentityType='EMAIL', IdentityValue='john@oldmail.com', IsPrimary=0
+*/
+CREATE TABLE recruit.CandidateIdentity (
+    CandidateIdentityId   BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CandidateIdentity PRIMARY KEY,
+    CandidateId           BIGINT NOT NULL,
+
+    IdentityType          NVARCHAR(20) NOT NULL,                    -- EMAIL, PHONE, LINKEDIN, OTHER
+    IdentityValue         NVARCHAR(320) NOT NULL,                   -- Email max length is 320
+    IdentityValueNorm     AS (LOWER(LTRIM(RTRIM(IdentityValue)))) PERSISTED,  -- Used for case-insensitive uniqueness
+
+    IsPrimary             BIT NOT NULL CONSTRAINT DF_CandidateIdentity_IsPrimary DEFAULT(0),
+    IsVerified            BIT NOT NULL CONSTRAINT DF_CandidateIdentity_IsVerified DEFAULT(0),
+    VerifiedOn            DATETIME2(0) NULL,
+
+    CreatedOn             DATETIME2(0) NOT NULL CONSTRAINT DF_CandidateIdentity_CreatedOn DEFAULT(SYSDATETIME()),
+
+    CONSTRAINT FK_CandidateIdentity_Candidate
+        FOREIGN KEY (CandidateId) REFERENCES recruit.Candidate(CandidateId)
+);
+GO
+
+/* Global unique EMAIL across shared pool.
+   NOTE: This enforces "no two candidates can have the same primary/alternate email",
+   because Email is an identity and must be unique system-wide.
+*/
+CREATE UNIQUE INDEX UX_CandidateIdentity_EmailUnique
+ON recruit.CandidateIdentity(IdentityType, IdentityValueNorm)
+WHERE IdentityType = N'EMAIL';
+GO
+
+/* One primary EMAIL per candidate */
+CREATE UNIQUE INDEX UX_CandidateIdentity_PrimaryEmailPerCandidate
+ON recruit.CandidateIdentity(CandidateId)
+WHERE IdentityType = N'EMAIL' AND IsPrimary = 1;
+GO
+
+CREATE INDEX IX_CandidateIdentity_Candidate
+ON recruit.CandidateIdentity(CandidateId, IdentityType, IsPrimary);
+GO
+
+
+/* recruit.CandidateDocument
+   - Stores metadata for resumes and other candidate documents
+   - Does NOT store the file content in DB
+   - Uses storage-agnostic locator:
+     StorageProvider + StorageLocator (+ optional region + provider metadata)
+
+   Example:
+   StorageProvider='AWS_S3'
+   StorageLocator='s3://candidate-docs/candidates/123/resume/v2/john_resume.pdf'
+
+   Resume versioning:
+   - DocumentType='RESUME'
+   - VersionNo increments per candidate (1,2,3...)
+   - IsPrimaryResume=1 indicates current resume to show/use by default
+*/
+CREATE TABLE recruit.CandidateDocument (
+    DocumentId            BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CandidateDocument PRIMARY KEY,
+    CandidateId           BIGINT NOT NULL,
+
+    DocumentType          NVARCHAR(30) NOT NULL,                    -- RESUME, CERT, GENERAL, ID, OTHER
+    VersionNo             INT NULL,                                 -- Mainly for RESUME (optional for other docs)
+    IsPrimaryResume       BIT NOT NULL CONSTRAINT DF_CandidateDocument_IsPrimaryResume DEFAULT(0),
+
+    FileNameOriginal      NVARCHAR(260) NOT NULL,
+    FileExtension         NVARCHAR(20) NULL,
+    MimeType              NVARCHAR(100) NULL,
+    FileSizeBytes         BIGINT NULL,
+
+    StorageProvider       NVARCHAR(30) NOT NULL,                    -- AWS_S3, AZURE_BLOB, GCS, ONEDRIVE, FILESHARE
+    StorageLocator        NVARCHAR(2048) NOT NULL,                  -- URI-like pointer (provider-specific)
+    StorageRegion         NVARCHAR(50) NULL,                        -- Optional (e.g., us-east-1). Keep generic.
+    ProviderMetaJson      NVARCHAR(MAX) NULL,                       -- e.g., {"etag":"...","versionId":"..."} (optional)
+
+    ChecksumSha256        VARBINARY(32) NULL,                       -- Optional: helps dedupe and integrity checks
+
+    SourceType            NVARCHAR(30) NULL,                        -- IMPORT, MANUAL, PARSE, EMAIL, etc.
+    SourceDetail          NVARCHAR(500) NULL,                       -- Notes like 'Imported from legacy folder Feb 2026'
+
+    ParseStatus           NVARCHAR(20) NULL,                        -- PENDING/SUCCESS/FAILED
+    ParsedText            NVARCHAR(MAX) NULL,                       -- Parsed resume text (can be moved later if very large)
+    ParsedOn              DATETIME2(0) NULL,
+
+    UploadedByUserId      BIGINT NULL,
+    UploadedOn            DATETIME2(0) NOT NULL CONSTRAINT DF_CandidateDocument_UploadedOn DEFAULT(SYSDATETIME()),
+    IsDeleted             BIT NOT NULL CONSTRAINT DF_CandidateDocument_IsDeleted DEFAULT(0),
+
+    CONSTRAINT FK_CandidateDocument_Candidate
+        FOREIGN KEY (CandidateId) REFERENCES recruit.Candidate(CandidateId)
+);
+GO
+
+/* Ensure only one primary resume per candidate (if not deleted) */
+CREATE UNIQUE INDEX UX_CandidateDocument_PrimaryResume
+ON recruit.CandidateDocument(CandidateId)
+WHERE DocumentType = N'RESUME' AND IsPrimaryResume = 1 AND IsDeleted = 0;
+GO
+
+CREATE INDEX IX_CandidateDocument_Candidate_Type
+ON recruit.CandidateDocument(CandidateId, DocumentType, IsDeleted)
+INCLUDE (VersionNo, FileNameOriginal, UploadedOn, ParseStatus, StorageProvider);
+GO
+
+
+/* recruit.ResumeParseRun
+   - Each parse attempt is recorded here (important for debugging)
+   - RawPayloadJson can store full parse response from parsing vendor
+*/
+CREATE TABLE recruit.ResumeParseRun (
+    ParseRunId            BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_ResumeParseRun PRIMARY KEY,
+    DocumentId            BIGINT NOT NULL,
+    ParserVendor          NVARCHAR(100) NULL,                       -- e.g., 'RChilli', 'Sovren', etc.
+    Status                NVARCHAR(20) NOT NULL,                    -- PENDING/SUCCESS/FAILED
+    RawPayloadJson        NVARCHAR(MAX) NULL,
+    ExtractedEmail        NVARCHAR(320) NULL,
+    ExtractedPhone        NVARCHAR(30) NULL,
+    StartedOn             DATETIME2(0) NOT NULL CONSTRAINT DF_ResumeParseRun_StartedOn DEFAULT(SYSDATETIME()),
+    CompletedOn           DATETIME2(0) NULL,
+    CONSTRAINT FK_ResumeParseRun_Document
+        FOREIGN KEY (DocumentId) REFERENCES recruit.CandidateDocument(DocumentId)
+);
+GO
+
+CREATE INDEX IX_ResumeParseRun_Document
+ON recruit.ResumeParseRun(DocumentId, Status, StartedOn DESC);
+GO
+
+
+/* recruit.Skill
+   - Global skill dictionary
+   - SkillNameNorm ensures 'Java' and ' java ' become same normalized key
+*/
+CREATE TABLE recruit.Skill (
+    SkillId               BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_Skill PRIMARY KEY,
+    SkillName             NVARCHAR(150) NOT NULL,                   -- e.g., Java, SAP Hybris, Spring Boot
+    SkillNameNorm         AS (LOWER(LTRIM(RTRIM(SkillName)))) PERSISTED
+);
+GO
+
+CREATE UNIQUE INDEX UX_Skill_Name
+ON recruit.Skill(SkillNameNorm);
+GO
+
+/* recruit.CandidateSkill
+   - Many-to-many: candidate can have many skills; skill can belong to many candidates
+   - SkillType supports HARD/SOFT/LANGUAGE categories used by filters
+*/
+CREATE TABLE recruit.CandidateSkill (
+    CandidateId           BIGINT NOT NULL,
+    SkillId               BIGINT NOT NULL,
+    SkillType             NVARCHAR(20) NOT NULL CONSTRAINT DF_CandidateSkill_SkillType DEFAULT(N'HARD'),
+    Years                 DECIMAL(5,2) NULL,                        -- Years using that skill
+    Proficiency           NVARCHAR(30) NULL,                         -- Beginner/Intermediate/Expert (optional)
+    CONSTRAINT PK_CandidateSkill PRIMARY KEY (CandidateId, SkillId, SkillType),
+    CONSTRAINT FK_CandidateSkill_Candidate FOREIGN KEY (CandidateId) REFERENCES recruit.Candidate(CandidateId),
+    CONSTRAINT FK_CandidateSkill_Skill FOREIGN KEY (SkillId) REFERENCES recruit.Skill(SkillId)
+);
+GO
+
+/* Critical index for "filter by skill" searches */
+CREATE INDEX IX_CandidateSkill_Skill
+ON recruit.CandidateSkill(SkillId, SkillType, CandidateId);
+GO
+
+
+/* recruit.Tag + recruit.CandidateTag
+   - Tags are free-form labels for organization/filtering
+   - Example tags: 'Hot', 'Bench', 'Priority', 'Iowa-ready'
+*/
+CREATE TABLE recruit.Tag (
+    TagId                 BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_Tag PRIMARY KEY,
+    TagName               NVARCHAR(80) NOT NULL,
+    TagNameNorm           AS (LOWER(LTRIM(RTRIM(TagName)))) PERSISTED
+);
+GO
+
+CREATE UNIQUE INDEX UX_Tag_Name
+ON recruit.Tag(TagNameNorm);
+GO
+
+CREATE TABLE recruit.CandidateTag (
+    CandidateId           BIGINT NOT NULL,
+    TagId                 BIGINT NOT NULL,
+    CreatedOn             DATETIME2(0) NOT NULL CONSTRAINT DF_CandidateTag_CreatedOn DEFAULT(SYSDATETIME()),
+    CONSTRAINT PK_CandidateTag PRIMARY KEY (CandidateId, TagId),
+    CONSTRAINT FK_CandidateTag_Candidate FOREIGN KEY (CandidateId) REFERENCES recruit.Candidate(CandidateId),
+    CONSTRAINT FK_CandidateTag_Tag FOREIGN KEY (TagId) REFERENCES recruit.Tag(TagId)
+);
+GO
+
+
+/* Education / Work / References / Certifications
+   - Multi-record tables to support Add More UI pattern
+*/
+CREATE TABLE recruit.CandidateEducation (
+    EducationId           BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CandidateEducation PRIMARY KEY,
+    CandidateId           BIGINT NOT NULL,
+    Institution           NVARCHAR(200) NULL,
+    Degree                NVARCHAR(150) NULL,
+    FieldOfStudy          NVARCHAR(150) NULL,
+    StartDate             DATE NULL,
+    EndDate               DATE NULL,
+    GPA                   NVARCHAR(20) NULL,
+    Notes                 NVARCHAR(MAX) NULL,
+    CONSTRAINT FK_CandidateEducation_Candidate FOREIGN KEY (CandidateId) REFERENCES recruit.Candidate(CandidateId)
+);
+GO
+
+CREATE TABLE recruit.CandidateWorkExperience (
+    WorkExperienceId      BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CandidateWorkExperience PRIMARY KEY,
+    CandidateId           BIGINT NOT NULL,
+    Company               NVARCHAR(200) NULL,
+    JobTitle              NVARCHAR(200) NULL,
+    StartDate             DATE NULL,
+    EndDate               DATE NULL,
+    IsCurrent             BIT NOT NULL CONSTRAINT DF_CandidateWorkExperience_IsCurrent DEFAULT(0),
+    Description           NVARCHAR(MAX) NULL,
+    CONSTRAINT FK_CandidateWorkExperience_Candidate FOREIGN KEY (CandidateId) REFERENCES recruit.Candidate(CandidateId)
+);
+GO
+
+CREATE TABLE recruit.CandidateReference (
+    ReferenceId           BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CandidateReference PRIMARY KEY,
+    CandidateId           BIGINT NOT NULL,
+    ReferenceName         NVARCHAR(200) NULL,
+    Company               NVARCHAR(200) NULL,
+    ContactDetails        NVARCHAR(300) NULL,
+    Relationship          NVARCHAR(200) NULL,
+    Notes                 NVARCHAR(MAX) NULL,
+    CONSTRAINT FK_CandidateReference_Candidate FOREIGN KEY (CandidateId) REFERENCES recruit.Candidate(CandidateId)
+);
+GO
+
+CREATE TABLE recruit.CandidateCertification (
+    CertificationId       BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CandidateCertification PRIMARY KEY,
+    CandidateId           BIGINT NOT NULL,
+    CertificationName     NVARCHAR(200) NULL,
+    IssuingOrganization   NVARCHAR(200) NULL,
+    IssueDate             DATE NULL,
+    ExpiryDate            DATE NULL,
+    CredentialId          NVARCHAR(200) NULL,
+    CredentialUrl         NVARCHAR(500) NULL,
+    CONSTRAINT FK_CandidateCertification_Candidate FOREIGN KEY (CandidateId) REFERENCES recruit.Candidate(CandidateId)
+);
+GO
+
+
+/* recruit.CandidateStatusHistory
+   - Stores status changes + inactive date ranges
+   - Useful for audit and reporting (who changed, when, why)
+*/
+CREATE TABLE recruit.CandidateStatusHistory (
+    StatusHistoryId       BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CandidateStatusHistory PRIMARY KEY,
+    CandidateId           BIGINT NOT NULL,
+    Status                NVARCHAR(20) NOT NULL,                    -- Available/Inactive/...
+    StartOn               DATETIME2(0) NOT NULL,                    -- Start of this status period
+    EndOn                 DATETIME2(0) NULL,                        -- End (NULL means current)
+    Reason                NVARCHAR(300) NULL,                       -- Optional reason
+    ChangedByUserId       BIGINT NULL,
+    ChangedOn             DATETIME2(0) NOT NULL CONSTRAINT DF_CandidateStatusHistory_ChangedOn DEFAULT(SYSDATETIME()),
+    CONSTRAINT FK_CandidateStatusHistory_Candidate FOREIGN KEY (CandidateId) REFERENCES recruit.Candidate(CandidateId)
+);
+GO
+
+CREATE INDEX IX_CandidateStatusHistory_Candidate
+ON recruit.CandidateStatusHistory(CandidateId, StartOn DESC);
+GO
+
+
+/* recruit.CandidateActivity
+   - Simple timeline / audit log
+   - Great for UI "Activities Timeline" tab
+   - Store small text description, plus references to related entities if needed
+*/
+CREATE TABLE recruit.CandidateActivity (
+    ActivityId            BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CandidateActivity PRIMARY KEY,
+    CandidateId           BIGINT NOT NULL,
+    ActivityType          NVARCHAR(50) NOT NULL,                    -- CREATED/UPDATED/MERGED/DOC_UPLOADED/etc.
+    ActivityText          NVARCHAR(1000) NULL,                      -- Human readable message
+    RelatedEntityType     NVARCHAR(50) NULL,                        -- DOCUMENT/STATUS/etc.
+    RelatedEntityId       BIGINT NULL,
+    CreatedByUserId       BIGINT NULL,
+    CreatedOn             DATETIME2(0) NOT NULL CONSTRAINT DF_CandidateActivity_CreatedOn DEFAULT(SYSDATETIME()),
+    CONSTRAINT FK_CandidateActivity_Candidate FOREIGN KEY (CandidateId) REFERENCES recruit.Candidate(CandidateId)
+);
+GO
+
+CREATE INDEX IX_CandidateActivity_Candidate_Time
+ON recruit.CandidateActivity(CandidateId, CreatedOn DESC)
+INCLUDE (ActivityType, ActivityText);
+GO
+
+
+/* recruit.CandidateCommunication
+   - Optional but supports your "Communications" tab requirement
+   - Stores message metadata; message bodies can be stored elsewhere and referenced via BodyRef if needed
+*/
+CREATE TABLE recruit.CandidateCommunication (
+    CommunicationId       BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CandidateCommunication PRIMARY KEY,
+    CandidateId           BIGINT NOT NULL,
+    Channel               NVARCHAR(20) NOT NULL,                    -- EMAIL/WHATSAPP/PHONE
+    Direction             NVARCHAR(10) NOT NULL,                    -- IN/OUT
+    Provider              NVARCHAR(30) NULL,                        -- GMAIL/OUTLOOK/WHATSAPP
+    ProviderMessageId     NVARCHAR(200) NULL,                       -- Message ID from provider
+    ThreadId              NVARCHAR(200) NULL,                       -- Conversation thread ID
+    Subject               NVARCHAR(300) NULL,
+    BodySnippet           NVARCHAR(1000) NULL,
+    BodyRef               NVARCHAR(500) NULL,                       -- Pointer to full body if stored elsewhere
+    SentOrReceivedOn      DATETIME2(0) NOT NULL,
+    CreatedByUserId       BIGINT NULL,
+    CreatedOn             DATETIME2(0) NOT NULL CONSTRAINT DF_CandidateCommunication_CreatedOn DEFAULT(SYSDATETIME()),
+    CONSTRAINT FK_CandidateCommunication_Candidate FOREIGN KEY (CandidateId) REFERENCES recruit.Candidate(CandidateId)
+);
+GO
+
+CREATE INDEX IX_CandidateCommunication_Candidate_Time
+ON recruit.CandidateCommunication(CandidateId, SentOrReceivedOn DESC);
+GO
+
+
+/* ============================================================
+   3) SEARCH SUPPORT TABLES (Traditional + AI)
+   ============================================================ */
+
+/* recruit.CandidateSearchText
+   - Materialized “search blob” per candidate (helps both keyword search and AI search)
+   - You typically rebuild this when:
+     - Candidate.ProfileSummary changes
+     - Candidate skills/tags change
+     - Primary resume ParsedText changes
+   - SearchText is what you index (FTS) and/or embed for semantic search
+*/
+CREATE TABLE recruit.CandidateSearchText (
+    CandidateId           BIGINT NOT NULL CONSTRAINT PK_CandidateSearchText PRIMARY KEY,
+    SearchText            NVARCHAR(MAX) NOT NULL,                   -- Combined text: summary + skills + resume text etc.
+    LastBuiltOn           DATETIME2(0) NOT NULL CONSTRAINT DF_CandidateSearchText_LastBuiltOn DEFAULT(SYSDATETIME()),
+    BuildVersion          INT NOT NULL CONSTRAINT DF_CandidateSearchText_BuildVersion DEFAULT(1),
+    CONSTRAINT FK_CandidateSearchText_Candidate FOREIGN KEY (CandidateId) REFERENCES recruit.Candidate(CandidateId)
+);
+GO
+
+/* recruit.CandidateEmbedding (Optional)
+   - Stores the semantic vector for CandidateSearchText
+   - If you use an external vector DB later, you can keep this table empty
+   - We store it as NVARCHAR(MAX) or VARBINARY(MAX) to stay version-agnostic.
+
+   Recommendation to team:
+   - Start with storing embeddings outside SQL (Azure AI Search/OpenSearch/etc.)
+   - Keep this table as optional fallback.
+*/
+CREATE TABLE recruit.CandidateEmbedding (
+    CandidateId           BIGINT NOT NULL,
+    EmbeddingModel        NVARCHAR(100) NOT NULL,                   -- e.g., 'text-embedding-3-large'
+    VectorFormat          NVARCHAR(20) NOT NULL,                    -- 'JSON' or 'BINARY'
+    VectorData            NVARCHAR(MAX) NULL,                       -- If JSON array string
+    VectorBytes           VARBINARY(MAX) NULL,                      -- If binary packed floats
+    CreatedOn             DATETIME2(0) NOT NULL CONSTRAINT DF_CandidateEmbedding_CreatedOn DEFAULT(SYSDATETIME()),
+    CONSTRAINT PK_CandidateEmbedding PRIMARY KEY (CandidateId, EmbeddingModel),
+    CONSTRAINT FK_CandidateEmbedding_Candidate FOREIGN KEY (CandidateId) REFERENCES recruit.Candidate(CandidateId)
+);
+GO
+
+/* recruit.AISearchLog
+   - Audit log for AI searches (critical for debugging & trust)
+   - Stores:
+     prompt text
+     extracted constraints json
+     which candidates were returned
+     runtime details
+*/
+CREATE TABLE recruit.AISearchLog (
+    AISearchLogId         BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_AISearchLog PRIMARY KEY,
+    UserId                BIGINT NULL,                              -- Who ran the query
+    PromptText            NVARCHAR(2000) NOT NULL,                   -- The natural language query
+    ParsedConstraintsJson NVARCHAR(MAX) NULL,                        -- AI extracted constraints (skills, location, relocate, etc.)
+    QueryStartedOn        DATETIME2(0) NOT NULL CONSTRAINT DF_AISearchLog_StartedOn DEFAULT(SYSDATETIME()),
+    QueryEndedOn          DATETIME2(0) NULL,
+    ResultCount           INT NULL,
+    ResultCandidateIdsJson NVARCHAR(MAX) NULL,                       -- e.g., [123,456,789]
+    Notes                NVARCHAR(1000) NULL
+);
+GO
+
+CREATE INDEX IX_AISearchLog_Time
+ON recruit.AISearchLog(QueryStartedOn DESC);
+GO
+
+
+/* ============================================================
+   4) EXAMPLES (commented-out) for Junior Team
+   ============================================================
+
+-- Example: Insert Country/State/City for USA/Iowa/Des Moines
+-- (In real life, you'd seed these via scripts)
+-- INSERT INTO core.Country (Iso2, Name) VALUES ('US', 'United States');
+-- DECLARE @US INT = SCOPE_IDENTITY();
+-- INSERT INTO core.StateProvince (CountryId, Code, Name) VALUES (@US, 'IA', 'Iowa');
+-- DECLARE @IA INT = SCOPE_IDENTITY();
+-- INSERT INTO core.City (StateId, Name) VALUES (@IA, 'Des Moines');
+-- DECLARE @DSM BIGINT = SCOPE_IDENTITY();
+
+-- Example: Create an address
+-- INSERT INTO core.Address (Line1, Line2, CityId, PostalCode)
+-- VALUES ('123 1st St', 'Apt 4B', @DSM, '50309');
+-- DECLARE @Addr BIGINT = SCOPE_IDENTITY();
+
+-- Example: Create a candidate
+-- INSERT INTO recruit.Candidate (
+--   CandidateCode, FirstName, LastName, CandidateStatus, RemoteStatus,
+--   YearsOfExperience, WillingToRelocate, WorkAuthorization, PrimaryAddressId
+-- ) VALUES (
+--   'OOC-1000', 'John', 'Doe', 'Available', 'Hybrid',
+--   7.5, 1, 'GC', @Addr
+-- );
+-- DECLARE @Cand BIGINT = SCOPE_IDENTITY();
+
+-- Example: Link address using EntityAddress too (supports multiple addresses)
+-- INSERT INTO core.EntityAddress (EntityType, EntityId, AddressId, AddressType, IsPrimary)
+-- VALUES ('CANDIDATE', @Cand, @Addr, 'HOME', 1);
+
+-- Example: Add email identity (primary)
+-- INSERT INTO recruit.CandidateIdentity (CandidateId, IdentityType, IdentityValue, IsPrimary)
+-- VALUES (@Cand, 'EMAIL', 'john.doe@email.com', 1);
+
+-- Example: Add skills
+-- INSERT INTO recruit.Skill (SkillName) VALUES ('Java');
+-- DECLARE @Java BIGINT = SCOPE_IDENTITY();
+-- INSERT INTO recruit.CandidateSkill (CandidateId, SkillId, SkillType, Years, Proficiency)
+-- VALUES (@Cand, @Java, 'HARD', 6.0, 'Expert');
+
+-- Example: Add resume document (S3 today, but storage-agnostic)
+-- INSERT INTO recruit.CandidateDocument (
+--   CandidateId, DocumentType, VersionNo, IsPrimaryResume,
+--   FileNameOriginal, MimeType, StorageProvider, StorageLocator, ProviderMetaJson
+-- ) VALUES (
+--   @Cand, 'RESUME', 2, 1,
+--   'John_Doe_Resume.pdf', 'application/pdf',
+--   'AWS_S3', 's3://candidate-docs/candidates/1000/resume/v2/John_Doe_Resume.pdf',
+--   '{"etag":"abc123","versionId":"v2"}'
+-- );
+
+   ============================================================ */

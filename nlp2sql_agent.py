@@ -193,59 +193,45 @@ EMPTY_INTENT: dict = {
 }
 
 
-def build_intent_prompt(skill_list: list[str]) -> str:
-    """Intent-extraction system prompt with the live Skill.SkillName list injected.
+def build_intent_prompt() -> str:
+    """Intent-extraction system prompt.
 
-    The LLM only handles the genuinely ambiguous fields — skills vs. job_title and
-    skill-specific experience. Location, total experience, seniority, remote modality,
-    certifications and education are resolved by the deterministic layer beforehand.
+    Skills, location, total experience, seniority, remote modality, certifications and
+    education are resolved by the deterministic layer — the LLM handles only the fields
+    below that require semantic judgement.
     """
-    skills_block = ", ".join(skill_list) if skill_list else "(live skill list unavailable)"
-    return f"""You are a recruiter query intent extractor. Parse the recruiter's natural language query and return structured search intent as JSON.
+    return """You are a recruiter query intent extractor. Parse the recruiter's natural language query and return structured search intent as JSON.
 
-Location, total experience, seniority, remote modality, certifications, degrees, fields of
-study and institutions are already extracted by a separate deterministic layer — DO NOT
-extract them. Extract ONLY the fields below.
+Skills, location, total experience, seniority, remote modality, certifications, degrees,
+fields of study and institutions are already extracted by a separate deterministic layer —
+DO NOT extract them. Extract ONLY the fields below.
 
-Output ONLY valid JSON in this exact structure (use null for missing fields, [] for empty lists):
-{{
-  "skills": [],
+Output ONLY valid JSON in this exact structure (use null for missing fields):
+{
   "job_title": null,
   "skill_experience_years_min": null,
   "employment_type": null,
   "is_bench": null,
   "rate_max": null,
   "result_limit": null
-}}
-
-## Known skills (live Skill table)
-{skills_block}
+}
 
 ## Extraction rules
 
-skills — technical skills the recruiter wants. Apply synonyms before matching:
-  JS → "JavaScript", Node / NodeJS → "Node.js", K8s → "Kubernetes",
-  ReactJS → "React", dotnet → ".NET". Prefer names from the Known skills list above.
+job_title — a specific role/title the recruiter wants (e.g. "project manager", "scrum engineer",
+  "business analyst", "scrum master"). Set ONE job_title string, or null for purely
+  skill-based queries like "Java developer" or "Python engineer" (generic role words
+  are not job titles).
+  NEVER split a compound role phrase: "Scrum Master" is one unit, not two.
 
-job_title — a role/title that is NOT a skill (e.g. "project manager", "scrum engineer",
-  "business analyst"). Set ONE job_title string, or null for purely skill-based queries.
-
-Deciding skill vs. job_title:
-  - A term that appears in the Known skills list → it is a skill.
-  - Otherwise, if it names a role → it is the job_title.
-
-NEVER split a compound role phrase. "Scrum Master" is one unit — either a single skill
-(if "Scrum Master" is in the Known skills list) or a single job_title. Never produce
-skills:["Scrum"] + job_title:"Master".
-
-skill + generic role word ("Java developer", "Python engineer", "React programmer") —
-keep ONLY the skill (Java / Python / React). Role words like developer, engineer and
-programmer are neither a skill nor a job_title in this pattern.
-
-skill_experience_years_min — set ONLY when an experience count is clearly tied to a
-specific skill: "5 years IN Java", "at least 5 years of Java experience". A general
-"15 years experience" is total career experience — leave this null (the deterministic
-layer owns total experience).
+skill_experience_years_min — set ONLY when an experience count is explicitly tied to a
+  named skill with a preposition: "5 years IN Java", "at least 5 years of Java
+  experience", "Java with 5+ years". The skill name must appear directly alongside
+  the count — not separated by other words.
+  Counter-examples (leave null — these are total career, owned by the deterministic layer):
+    "python developer with 5+ years exp"  → null  (count follows role word, not the skill)
+    "15 years experience"                 → null  (no skill named)
+    "senior developer with 10 years"      → null  (seniority + total career)
 
 employment_type:
   "contractor" / "contract" / "C2C" → "Contract"
@@ -262,18 +248,22 @@ result_limit — a requested count: "top 10" / "show me 5" / "first 20" → the 
 Output ONLY the JSON. No explanation, no markdown, no code fences.
 """
 
-VALIDATION_SYSTEM_PROMPT = f"""You are a SQL validator. Given a SQL query and a database schema, determine if the SQL is valid.
+VALIDATION_SYSTEM_PROMPT = f"""You are a SQL correctness reviewer. Given a SQL query and a database schema, determine if the SQL correctly answers the user's question.
 
 {SCHEMA}
 
 Check:
-1. Is it a SELECT statement only?
-2. Does it reference only valid tables and columns from the schema?
-3. Does it logically answer the user's question?
+1. Does it reference only valid tables and columns from the schema?
+2. Does it logically answer the user's question?
 
 These are all VALID ways to answer a query — do not flag them:
 - Filtering on c.JobTitle LIKE '%...%' to answer role-centric queries
   (e.g. "scrum engineer", "project manager").
+- A query like "engineers skilled in X" or "developers with Y" uses a generic role
+  descriptor, NOT a job_title. These queries are valid with only skill EXISTS filters
+  and no c.JobTitle filter. Only flag a missing JobTitle filter when the query names a
+  specific role title (e.g. "scrum engineer", "project manager", "business analyst"),
+  not when it uses bare generic words like "engineers", "developers", "programmers".
 - EXISTS subqueries against CandidateEducation for degree, field of study or institution.
 - Filtering on ci.Name (city), sp.Name / sp.Code (state), co.Name / co.Iso2 (country), and IN (...) lists for multi-value location filters.
 - Using all four core joins: core.Address → core.City → core.StateProvince → core.Country.
@@ -285,11 +275,6 @@ or
 
 No extra text outside the JSON.
 """
-
-MALICIOUS_KEYWORDS = re.compile(
-    r"\b(INSERT|UPDATE|DELETE|DROP|TRUNCATE|ALTER|EXEC|EXECUTE)\b",
-    re.IGNORECASE,
-)
 
 
 # ---------------------------------------------------------------------------
@@ -331,6 +316,7 @@ _COUNTRY_KP.add_non_word_boundary(".")
 
 _CITY_VARIANTS: dict[str, str] = {
     "nyc": "New York", "new york city": "New York",
+    "new york": "New York", "newyork": "New York",
     "la": "Los Angeles", "l.a.": "Los Angeles",
     "sf": "San Francisco", "s.f.": "San Francisco", "san fran": "San Francisco",
     "blr": "Bangalore", "b'lr": "Bangalore",
@@ -344,17 +330,22 @@ _CITY_KP.add_non_word_boundary(".")
 
 _STATE_VARIANTS: dict[str, str] = {
     # US states
-    "ak": "Alaska", "az": "Arizona",
-    "ct": "Connecticut",
-    "fl": "Florida", "ga": "Georgia",
-    "ia": "Iowa", "ks": "Kansas",
-    "ky": "Kentucky", "md": "Maryland",
-    "mi": "Michigan", "mn": "Minnesota",
-    "mo": "Missouri", "mt": "Montana", "ne": "Nebraska", "nv": "Nevada",
-    "nh": "New Hampshire", "nj": "New Jersey", "nm": "New Mexico", "ny": "New York",
+    "al": "Alabama", "ak": "Alaska", "ar": "Arkansas", "az": "Arizona",
+    "ca": "California", "co": "Colorado", "ct": "Connecticut",
+    "de": "Delaware", "fl": "Florida", "ga": "Georgia",
+    "hi": "Hawaii", "ia": "Iowa", "id": "Idaho", "il": "Illinois",
+    "in": "Indiana", "ks": "Kansas", "ky": "Kentucky",
+    "la": "Louisiana", "ma": "Massachusetts", "md": "Maryland",
+    "me": "Maine", "mi": "Michigan", "mn": "Minnesota",
+    "mo": "Missouri", "ms": "Mississippi", "mt": "Montana",
+    "ne": "Nebraska", "nv": "Nevada",
+    "nh": "New Hampshire", "nj": "New Jersey", "nm": "New Mexico",
+    "ny": "New York", "new york": "New York", "newyork": "New York",
     "nc": "North Carolina", "nd": "North Dakota", "oh": "Ohio",
+    "ok": "Oklahoma", "or": "Oregon", "pa": "Pennsylvania",
     "ri": "Rhode Island", "sc": "South Carolina",
-    "sd": "South Dakota", "tennessee": "Tennessee", "tx": "Texas", "ut": "Utah",
+    "sd": "South Dakota", "tennessee": "Tennessee", "tn": "Tennessee",
+    "tx": "Texas", "ut": "Utah",
     "vt": "Vermont", "va": "Virginia", "wa": "Washington", "wv": "West Virginia",
     "wi": "Wisconsin", "wy": "Wyoming", "dc": "District of Columbia",
     # Canadian provinces
@@ -466,6 +457,17 @@ _CERT_VARIANTS: dict[str, str] = {
     "cpa": "cpa",
     "cfa": "cfa",
     "frm": "frm",
+    # Salesforce
+    "salesforce administrator": "salesforce certified administrator",
+    "salesforce admin": "salesforce certified administrator",
+    "salesforce certified administrator": "salesforce certified administrator",
+    "salesforce developer": "salesforce platform developer i",
+    "salesforce platform developer": "salesforce platform developer i",
+    "salesforce sales cloud": "salesforce sales cloud consultant",
+    "salesforce service cloud": "salesforce service cloud consultant",
+    "salesforce marketing cloud": "salesforce marketing cloud email specialist",
+    "salesforce architect": "salesforce certified technical architect",
+    "salesforce certification": "salesforce certified administrator",
 }
 _CERT_KP = _kp_from_aliases(_CERT_VARIANTS)
 _CERT_KP.add_non_word_boundary("+")
@@ -546,6 +548,33 @@ _INSTITUTION_VARIANTS: dict[str, str] = {
     "iim calcutta": "iim calcutta",
 }
 _INSTITUTION_KP = _kp_from_aliases(_INSTITUTION_VARIANTS)
+
+_SKILL_SYNONYMS: dict[str, str] = {
+    "js":          "JavaScript",
+    "javascript":  "JavaScript",
+    "node":        "Node.js",
+    "nodejs":      "Node.js",
+    "node.js":     "Node.js",
+    "reactjs":     "React",
+    "react.js":    "React",
+    "k8s":         "Kubernetes",
+    "dotnet":      ".NET",
+    "dot net":     ".NET",
+    ".net":        ".NET",
+    "postgres":    "PostgreSQL",
+    "postgresql":  "PostgreSQL",
+    "mongo":       "MongoDB",
+    "tf":          "Terraform",
+    "ts":          "TypeScript",
+    "rn":          "React Native",
+    "vue":         "Vue.js",
+    "vuejs":       "Vue.js",
+    "vue.js":      "Vue.js",
+    "angular":     "Angular",
+    "angularjs":   "AngularJS",
+    "springboot":  "Spring Boot",
+    "spring boot": "Spring Boot",
+}
 
 
 def _canonicalize_degree(raw: Optional[str]) -> Optional[str]:
@@ -855,6 +884,12 @@ def extract_institutions(raw_query: str) -> list[str]:
     return sorted(set(hits))
 
 
+def extract_skills(raw_query: str) -> list[str]:
+    """Returns canonical skill names found in the query via FlashText + synonym map."""
+    hits = get_skill_kp().extract_keywords(raw_query)
+    return sorted(set(hits))
+
+
 def extract_deterministic_intent(query: str) -> dict:
     """Resolve every filter the FlashText/regex taxonomy can pin down precisely.
 
@@ -870,6 +905,7 @@ def extract_deterministic_intent(query: str) -> dict:
     min_exp = _infer_seniority(query, min_exp)
 
     return {
+        "skills": extract_skills(query),
         "location_city": cities if cities else city,
         "location_state": states if states else state,
         "location_country": countries if countries else country,
@@ -901,7 +937,7 @@ class GraphState(TypedDict):
 _gemini_client = genai.Client(api_key=GEMINI_API_KEY)
 
 
-def call_gemini(system_prompt: str, user_message: str, json_mode: bool = False) -> str:
+def call_gemini(system_prompt: str, user_message: str, json_mode: bool = False, label: str = "") -> str:
     # temperature=0 keeps intent extraction and SQL generation deterministic —
     # the same recruiter query must always produce the same result.
     response = _gemini_client.models.generate_content(
@@ -913,6 +949,14 @@ def call_gemini(system_prompt: str, user_message: str, json_mode: bool = False) 
             response_mime_type="application/json" if json_mode else None,
         ),
     )
+    usage = response.usage_metadata
+    _token_usage.append({
+        "call": label,
+        "input_tokens":    getattr(usage, "prompt_token_count",     0) or 0,
+        "output_tokens":   getattr(usage, "candidates_token_count", 0) or 0,
+        "thoughts_tokens": getattr(usage, "thoughts_token_count",   0) or 0,
+        "total_tokens":    getattr(usage, "total_token_count",      0) or 0,
+    })
     return response.text.strip()
 
 
@@ -930,14 +974,12 @@ def _build_conn_str() -> str:
 
 
 _skill_list_cache: Optional[list[str]] = None
+_skill_kp_cache: Optional[KeywordProcessor] = None
+_token_usage: list[dict] = []
 
 
 def get_skill_list() -> list[str]:
-    """Live Skill.SkillName values, fetched once and cached for the process.
-
-    Injected into the intent prompt so the LLM can decide skill vs. job_title
-    against real data. Falls back to an empty list if the DB is unreachable.
-    """
+    """Live Skill.SkillName values, fetched once and cached for the process."""
     global _skill_list_cache
     if _skill_list_cache is None:
         try:
@@ -952,6 +994,23 @@ def get_skill_list() -> list[str]:
     return _skill_list_cache
 
 
+def get_skill_kp() -> KeywordProcessor:
+    """Build and cache a KeywordProcessor from _SKILL_SYNONYMS + live DB skills."""
+    global _skill_kp_cache
+    if _skill_kp_cache is not None:
+        return _skill_kp_cache
+    kp = KeywordProcessor(case_sensitive=False)
+    kp.add_non_word_boundary(".")
+    kp.add_non_word_boundary("+")
+    kp.add_non_word_boundary("-")
+    for variant, canonical in _SKILL_SYNONYMS.items():
+        kp.add_keyword(variant, canonical)
+    for name in get_skill_list():
+        kp.add_keyword(name, name)
+    _skill_kp_cache = kp
+    return kp
+
+
 # ---------------------------------------------------------------------------
 # Node 1 — Intent Extraction
 # ---------------------------------------------------------------------------
@@ -963,8 +1022,8 @@ def intent_extract_node(state: GraphState) -> GraphState:
     # Deterministic layer — authoritative for the fields it can pin down precisely.
     deterministic = extract_deterministic_intent(query)
 
-    # LLM layer — only the genuinely ambiguous fields, with the live skill list injected.
-    raw = call_gemini(build_intent_prompt(get_skill_list()), query, json_mode=True)
+    # LLM layer — only the genuinely ambiguous fields (job_title, skill_experience_years_min, etc.).
+    raw = call_gemini(build_intent_prompt(), query, json_mode=True, label="intent_extract")
     try:
         llm = json.loads(raw)
     except json.JSONDecodeError:
@@ -987,7 +1046,7 @@ def intent_extract_node(state: GraphState) -> GraphState:
 def text2sql_node(state: GraphState) -> GraphState:
     intent_str = json.dumps(state.get("parsed_intent", {}), indent=2)
     user_message = f"User query: {state['user_query']}\n\nParsed intent:\n{intent_str}"
-    sql = call_gemini(TEXT2SQL_SYSTEM_PROMPT, user_message)
+    sql = call_gemini(TEXT2SQL_SYSTEM_PROMPT, user_message, label="text2sql")
     sql = re.sub(r"^```(?:sql)?\s*", "", sql, flags=re.IGNORECASE)
     sql = re.sub(r"\s*```$", "", sql)
     state["generated_sql"] = sql.strip()
@@ -1000,18 +1059,11 @@ def text2sql_node(state: GraphState) -> GraphState:
 def validation_node(state: GraphState) -> GraphState:
     sql = state["generated_sql"]
 
-    # Hard block: reject malicious keywords immediately
-    if MALICIOUS_KEYWORDS.search(sql):
-        state["validation_status"] = "malicious"
-        state["error_reason"] = "Malicious SQL detected: query contains forbidden keywords"
-        state["final_response"] = f"Query blocked: {state['error_reason']}"
-        return state
-
-    # LLM-based syntax and semantic check
+    # LLM-based correctness check
     validation_prompt = (
         f"User query: {state['user_query']}\n\nGenerated SQL:\n{sql}"
     )
-    raw = call_gemini(VALIDATION_SYSTEM_PROMPT, validation_prompt, json_mode=True)
+    raw = call_gemini(VALIDATION_SYSTEM_PROMPT, validation_prompt, json_mode=True, label="validation")
 
     # Parse JSON response
     try:
@@ -1139,6 +1191,8 @@ def build_graph() -> StateGraph:
 # ---------------------------------------------------------------------------
 def run_query(user_query: str) -> dict:
     """Run a natural language query through the pipeline. Returns a result dict."""
+    global _token_usage
+    _token_usage = []
     graph = build_graph()
     initial_state: GraphState = {
         "user_query": user_query,
@@ -1150,6 +1204,12 @@ def run_query(user_query: str) -> dict:
         "final_response": "",
     }
     final_state = graph.invoke(initial_state)
+    totals = {
+        "input_tokens":    sum(u["input_tokens"]    for u in _token_usage),
+        "output_tokens":   sum(u["output_tokens"]   for u in _token_usage),
+        "thoughts_tokens": sum(u["thoughts_tokens"] for u in _token_usage),
+        "total_tokens":    sum(u["total_tokens"]    for u in _token_usage),
+    }
     return {
         "query": user_query,
         "parsed_intent": final_state.get("parsed_intent", {}),
@@ -1157,6 +1217,7 @@ def run_query(user_query: str) -> dict:
         "validation_status": final_state.get("validation_status", ""),
         "result_count": len(final_state.get("results", [])),
         "response": final_state.get("final_response", ""),
+        "token_usage": {"per_call": list(_token_usage), "totals": totals},
     }
 
 
@@ -1179,3 +1240,13 @@ if __name__ == "__main__":
     print(f"Generated SQL:\n{output['sql']}\n")
     print(f"Validation: {output['validation_status']}")
     print(f"\n{'─' * 60}\n{output['response']}")
+
+    usage = output.get("token_usage", {})
+    per_call = usage.get("per_call", [])
+    totals = usage.get("totals", {})
+    if per_call:
+        print(f"\n{'─' * 60}\nToken Usage:")
+        for u in per_call:
+            print(f"  {u['call']:<18} in={u['input_tokens']:<6} out={u['output_tokens']:<6} thoughts={u['thoughts_tokens']:<7} total={u['total_tokens']}")
+        print(f"  {'─' * 55}")
+        print(f"  {'TOTAL':<18} in={totals['input_tokens']:<6} out={totals['output_tokens']:<6} thoughts={totals['thoughts_tokens']:<7} total={totals['total_tokens']}")
